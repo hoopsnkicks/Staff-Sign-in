@@ -104,206 +104,226 @@
     .status.info { background: #eff6ff; color: #1e40af; }
     .status.success { background: #ecfdf5; color: #065f46; }
     .status.error { background: #fef2f2; color: #991b1b; }
-    .hidden { display: none; }
+    [hidden] { display: none !important; }
+    .hint { font-size: 13px; color: #4b5563; line-height: 1.5; }
+    .remember { display: flex; align-items: center; gap: 9px; }
+    .remember input { width: auto; margin: 0; }
+    .success-panel { border-left: 4px solid #059669; padding: 8px 14px; background: #ecfdf5; }
+    .success-panel h2 { font-size: 20px; margin: 4px 0; }
+    .success-panel p { line-height: 1.5; }
+    .recovery { margin-top: 16px; }
   </style>
 </head>
 <body>
   <main class="card">
     <h1>Lindley Staff Sign-In</h1>
-    <p class="subtitle">Location access is required when requesting a code and when signing in.</p>
-
-    <div id="testBadge" class="badge">TEST MODE: Live attendance will not be recorded.</div>
-
-    <div id="stepEmail">
-      <label for="emailInput">Work Email Address</label>
+    <p class="subtitle">Have your work email ready. Location access is needed to request a code and record attendance.</p>
+    <div id="testBadge" class="badge visible" hidden>TEST MODE: Live attendance will not be recorded.</div>
+    <section id="stepEmail">
+      <label for="emailInput">Work email address</label>
       <input id="emailInput" type="email" autocomplete="email" placeholder="name@brettdassociates.com" required>
       <label for="nameInput">Name</label>
-      <input id="nameInput" type="text" autocomplete="name" placeholder="Full Name" required>
-      <button id="sendCodeBtn" type="button">Send Verification Code</button>
+      <input id="nameInput" type="text" autocomplete="name" placeholder="Full name" required>
+      <label class="remember"><input id="rememberInput" type="checkbox"> Remember my details on this device</label>
+      <p class="hint">Leave this off on a shared device. Verification codes are never saved.</p>
+      <button id="sendCodeBtn" type="button">Send verification code</button>
       <button id="haveCodeBtn" class="secondary-btn" type="button">I already have a code</button>
-    </div>
-
-    <div id="stepVerify" class="hidden">
-      <label for="verifyEmailInput">Work Email Address</label>
+    </section>
+    <section id="stepVerify" hidden>
+      <label for="verifyEmailInput">Work email address</label>
       <input id="verifyEmailInput" type="email" autocomplete="email" required>
       <label for="verifyNameInput">Name</label>
       <input id="verifyNameInput" type="text" autocomplete="name" required>
-      <label for="codeInput">Verification Code</label>
-      <input id="codeInput" type="text" inputmode="numeric" pattern="[0-9]{4}" maxlength="4" autocomplete="one-time-code" placeholder="4-digit PIN" required>
-      <button id="verifyBtn" type="button">Verify &amp; Sign In</button>
-      <button id="backBtn" class="secondary-btn" type="button">Request a new code</button>
-    </div>
-
+      <label for="codeInput">Verification code</label>
+      <input id="codeInput" type="text" inputmode="numeric" pattern="[0-9]{4}" maxlength="4" autocomplete="one-time-code" placeholder="4-digit code" required>
+      <button id="verifyBtn" type="button">Verify &amp; sign in</button>
+      <button id="resendBtn" class="secondary-btn" type="button">Resend code</button>
+      <p id="cooldownLabel" class="hint" aria-live="off"></p>
+      <button id="backBtn" class="secondary-btn" type="button">Change details</button>
+      <button id="anotherBtn" class="secondary-btn" type="button" hidden>Record another sign-in today</button>
+      <button id="doneBtn" class="secondary-btn" type="button" hidden>Keep my earlier sign-in</button>
+    </section>
+    <section id="successPanel" class="success-panel" hidden aria-live="polite">
+      <h2 id="successTitle"></h2><p id="successDetails"></p>
+    </section>
     <div id="statusBox" class="status" role="status" aria-live="polite"></div>
+    <section id="recoveryPanel" class="recovery" hidden>
+      <button id="checkBtn" type="button">Check this sign-in</button>
+      <button id="retryBtn" class="secondary-btn" type="button">Retry this sign-in</button>
+      <p class="hint">Checking does not add an entry. Retrying this attempt uses the same receipt reference.</p>
+    </section>
+    <button id="switchBtn" class="secondary-btn" type="button">Use another account / forget my details</button>
   </main>
 
   <script>
-    const WEB_APP_URL = 'https://script.google.com/macros/s/AKfycbxin6zr5Al8vLw51G_yWHXuO-MiOyzBT9ucha2eSMsA0NxY4MgTdpma1pfpl1AIL7eZ/exec';
+'use strict';
+const WEB_APP_URL = 'https://script.google.com/macros/s/AKfycbxin6zr5Al8vLw51G_yWHXuO-MiOyzBT9ucha2eSMsA0NxY4MgTdpma1pfpl1AIL7eZ/exec';
+const $ = id => document.getElementById(id);
+const ids = ['emailInput','nameInput','verifyEmailInput','verifyNameInput','codeInput','rememberInput','sendCodeBtn','haveCodeBtn','verifyBtn','backBtn','resendBtn','checkBtn','retryBtn','anotherBtn','doneBtn','switchBtn','stepEmail','stepVerify','successPanel','successTitle','successDetails','recoveryPanel','statusBox','testBadge','cooldownLabel'];
+const el = Object.fromEntries(ids.map(id => [id, $(id)]));
+const PROFILE_KEY = 'lindley.staff.v1', PENDING_KEY = 'lindley.pending.v2', COOLDOWN_KEY = 'lindley.cooldown.v1';
+let busy = false, pending = readStorage('sessionStorage', PENDING_KEY), successful = false, alreadyToday = false, todayResult = null;
+let cooldowns = readStorage('sessionStorage', COOLDOWN_KEY) || {};
+function readStorage(storage, key) { try { return JSON.parse(globalThis[storage].getItem(key)); } catch (_) { return null; } }
+function saveStorage(storage, key, value) { try { value === null ? globalThis[storage].removeItem(key) : globalThis[storage].setItem(key, JSON.stringify(value)); return true; } catch (_) { return false; } }
+function status(text, type = 'info') { el.statusBox.textContent = text; el.statusBox.className = 'status visible ' + type; }
+function show(node, visible) { node.hidden = !visible; }
+function currentEmail() { return (el.stepVerify.hidden ? el.emailInput.value : el.verifyEmailInput.value).trim().toLowerCase(); }
+function remaining() { return Math.max(0, Math.ceil(((cooldowns[currentEmail()] || 0) - Date.now()) / 1000)); }
+function renderControls() {
+  const seconds = remaining();
+  ['sendCodeBtn','haveCodeBtn','verifyBtn','backBtn','resendBtn','checkBtn','retryBtn','anotherBtn','doneBtn','switchBtn'].forEach(id => { el[id].disabled = busy; });
+  ['emailInput','nameInput','verifyEmailInput','verifyNameInput','codeInput','rememberInput'].forEach(id => { el[id].disabled = busy; });
+  el.sendCodeBtn.disabled = busy || seconds > 0;
+  el.resendBtn.disabled = busy || seconds > 0 || !!pending;
+  el.backBtn.disabled = busy || !!pending;
+  el.verifyBtn.disabled = busy || !!pending || alreadyToday;
+  el.switchBtn.disabled = busy || !!pending;
+  if (pending) { el.verifyEmailInput.disabled = true; el.verifyNameInput.disabled = true; }
+  el.sendCodeBtn.textContent = seconds ? 'Send code in ' + seconds + 's' : 'Send verification code';
+  el.resendBtn.textContent = seconds ? 'Resend code in ' + seconds + 's' : 'Resend code';
+  el.cooldownLabel.textContent = seconds ? 'You can request another code in ' + seconds + ' seconds.' : 'Codes expire after 10 minutes. Check your spam folder if needed.';
+  show(el.recoveryPanel, !!pending && !successful);
+}
+function setBusy(value) { busy = value; renderControls(); }
+function remember(email, name) {
+  if (!el.rememberInput.checked) { saveStorage('localStorage', PROFILE_KEY, null); return; }
+  if (!saveStorage('localStorage', PROFILE_KEY, {email, name})) status('This browser cannot remember your details. You can still sign in.', 'info');
+}
+function verifyStep(email, name) {
+  el.verifyEmailInput.value = email; el.verifyNameInput.value = name;
+  show(el.stepEmail, false); show(el.stepVerify, true); show(el.successPanel, false);
+  renderControls(); el.codeInput.focus();
+}
+async function backend(action, args) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 45000);
+  try {
+    const response = await fetch(WEB_APP_URL, {method:'POST', headers:{'Content-Type':'text/plain;charset=utf-8'}, body:JSON.stringify({action, args}), signal:controller.signal, credentials:'omit'});
+    if (!response.ok) throw new Error('The connection to the sign-in service was interrupted.');
+    const data = await response.json();
+    if (!data || typeof data.ok !== 'boolean') throw new Error('The sign-in service returned an unreadable response.');
+    if (!data.ok) { const err = new Error(data.error || 'The request was not completed.'); err.code = data.code || 'UNKNOWN'; err.definitive = true; throw err; }
+    if (!data.result || data.result.protocolVersion !== 2) { const err = new Error('The sign-in update is not live yet. Contact the office before trying again.'); err.definitive = true; throw err; }
+    return data.result;
+  } catch (err) {
+    if (!err.definitive) { err.uncertain = true; err.message = 'The connection was interrupted or timed out.'; }
+    throw err;
+  } finally { clearTimeout(timer); }
+}
+function position() {
+  return new Promise((resolve, reject) => {
+    if (!navigator.geolocation) return reject(new Error('This browser cannot check location. Use a browser with location access.'));
+    navigator.geolocation.getCurrentPosition(p => resolve({latitude:p.coords.latitude, longitude:p.coords.longitude, accuracy:p.coords.accuracy, timestamp:p.timestamp || Date.now()}), e => reject(new Error(e.code === 1 ? 'Location is blocked. Allow location access in your browser settings, then retry.' : e.code === 3 ? 'The location check timed out. Move near a window or entrance, then retry.' : 'Your location could not be determined. Check that location services are on, then retry.')), {enableHighAccuracy:true, timeout:60000, maximumAge:0});
+  });
+}
+function identity(emailNode, nameNode) {
+  const email = emailNode.value.trim().toLowerCase(), name = nameNode.value.trim();
+  if (!email || !name || !emailNode.checkValidity()) throw new Error('Enter a valid work email address and your name.');
+  return {email, name};
+}
+function pin() {
+  const code = el.codeInput.value.trim();
+  if (!/^[0-9]{4}$/.test(code)) throw new Error('Enter the four-digit code from your email.');
+  return code;
+}
+function newId() {
+  if (crypto.randomUUID) return crypto.randomUUID();
+  return Array.from(crypto.getRandomValues(new Uint8Array(24)), b => b.toString(16).padStart(2,'0')).join('');
+}
+function keepPending(value) { pending = value; saveStorage('sessionStorage', PENDING_KEY, value); renderControls(); }
+function badge(result) { show(el.testBadge, !!result.testMode); }
+function showResult(result) {
+  badge(result);
+  if (result.alreadyToday) {
+    alreadyToday = true; todayResult = result; keepPending(null);
+    status(result.message, 'success');
+    show(el.anotherBtn, true); show(el.doneBtn, true); el.verifyBtn.disabled = true;
+    return;
+  }
+  if (!result.recorded) { status(result.message + ' Select “Retry this sign-in” below.', 'info'); return; }
+  successful = true; keepPending(null); el.codeInput.value = '';
+  show(el.stepEmail, false); show(el.stepVerify, false); show(el.successPanel, true); show(el.recoveryPanel, false);
+  el.successTitle.textContent = result.testMode ? 'Test complete' : result.replayed ? 'Sign-in confirmed' : 'You’re signed in';
+  el.successDetails.textContent = result.name + ' — ' + result.dateLabel + ' at ' + result.timeLabel;
+  status(result.testMode ? 'No live attendance was recorded.' : 'Your attendance is recorded. You can close this page.', 'success');
+}
+async function sendCode(fromVerify) {
+  if (busy || pending || remaining()) return;
+  let who;
+  try { who = identity(fromVerify ? el.verifyEmailInput : el.emailInput, fromVerify ? el.verifyNameInput : el.nameInput); }
+  catch (err) { status(err.message, 'error'); return; }
+  setBusy(true); status('Checking your location…');
+  try {
+    await backend('getCapabilities', []);
+    const p = await position(); status('Sending your verification code…');
+    // If the response is lost, the code may still have been emailed.
+    cooldowns[who.email] = Date.now() + 60000; saveStorage('sessionStorage', COOLDOWN_KEY, cooldowns);
+    const result = await backend('requestCode', [who.email, p]);
+    remember(who.email, who.name); badge(result); verifyStep(who.email, who.name);
+    status('Code sent. Check your inbox and enter the four-digit code below.', 'success');
+  } catch (err) {
+    if (err.uncertain) { verifyStep(who.email, who.name); status('The response was interrupted. A code may still arrive—check your inbox. You can resend after the countdown.', 'error'); }
+    else status(err.message, 'error');
+  } finally { setBusy(false); }
+}
+async function submit(allowAdditional = false, retry = false) {
+  if (busy || (pending && !retry)) return;
+  let who, code;
+  try { who = identity(el.verifyEmailInput, el.verifyNameInput); code = pin(); }
+  catch (err) { status(err.message, 'error'); return; }
+  setBusy(true); status('Checking your location…');
+  let sent = false;
+  try {
+    await backend('getCapabilities', []);
+    const p = await position();
+    if (!pending) keepPending({email:who.email, name:who.name, submissionId:newId(), allowAdditional});
+    status('Verifying your code and recording attendance…');
+    sent = true;
+    const result = await backend('verifyAndCheckIn', [pending.email, code, p, pending.name, {submissionId:pending.submissionId, allowAdditional:pending.allowAdditional}]);
+    remember(who.email, who.name); showResult(result);
+  } catch (err) {
+    if (sent && (err.uncertain || err.code === 'UNKNOWN')) status('Your attendance may already be recorded. Select “Check this sign-in” first, or retry this same attempt safely.', 'error');
+    else { if (err.definitive) keepPending(null); status(err.message, 'error'); }
+  } finally { setBusy(false); }
+}
+async function checkSubmission() {
+  if (busy || !pending) return;
+  let code; try { code = pin(); } catch (err) { status(err.message, 'error'); return; }
+  setBusy(true); status('Checking whether this sign-in was recorded…');
+  try { showResult(await backend('getSubmissionStatus', [pending.email, code, pending.submissionId])); }
+  catch (err) { status(err.uncertain ? 'The result could not be checked. Keep this page open and check again when connected.' : err.message, 'error'); }
+  finally { setBusy(false); }
+}
+el.sendCodeBtn.addEventListener('click', () => sendCode(false));
+el.resendBtn.addEventListener('click', () => sendCode(true));
+el.haveCodeBtn.addEventListener('click', () => verifyStep(el.emailInput.value.trim(), el.nameInput.value.trim()));
+el.verifyBtn.addEventListener('click', () => submit());
+el.retryBtn.addEventListener('click', () => submit(pending && pending.allowAdditional, true));
+el.checkBtn.addEventListener('click', checkSubmission);
+el.anotherBtn.addEventListener('click', () => submit(true));
+el.doneBtn.addEventListener('click', () => { if (todayResult) showResult(Object.assign({}, todayResult, {recorded:true, replayed:true})); });
+el.backBtn.addEventListener('click', () => {
+  if (pending || busy) return;
+  el.emailInput.value = el.verifyEmailInput.value; el.nameInput.value = el.verifyNameInput.value;
+  show(el.stepVerify, false); show(el.stepEmail, true); renderControls();
+});
+el.switchBtn.addEventListener('click', () => {
+  if (busy) return;
+  saveStorage('localStorage', PROFILE_KEY, null); keepPending(null); successful = false; alreadyToday = false; todayResult = null;
+  ['emailInput','nameInput','verifyEmailInput','verifyNameInput','codeInput'].forEach(id => { el[id].value = ''; });
+  el.rememberInput.checked = false; show(el.successPanel, false); show(el.stepVerify, false); show(el.stepEmail, true); show(el.anotherBtn, false); show(el.doneBtn, false);
+  status('Enter the next staff member’s details.'); renderControls(); el.emailInput.focus();
+});
+el.rememberInput.addEventListener('change', () => remember(el.emailInput.value.trim(), el.nameInput.value.trim()));
+['emailInput','verifyEmailInput','verifyNameInput'].forEach(id => el[id].addEventListener('input', () => { alreadyToday = false; todayResult = null; show(el.anotherBtn, false); show(el.doneBtn, false); renderControls(); }));
+const profile = readStorage('localStorage', PROFILE_KEY);
+if (profile && typeof profile.email === 'string' && typeof profile.name === 'string') { el.emailInput.value = profile.email; el.nameInput.value = profile.name; el.rememberInput.checked = true; }
+if (pending && typeof pending.email === 'string' && typeof pending.name === 'string' && /^[a-zA-Z0-9_-]{20,100}$/.test(pending.submissionId)) {
+  verifyStep(pending.email, pending.name); status('A previous sign-in needs checking. Re-enter its code, then select “Check this sign-in.” Your code is never saved on this device.');
+} else { keepPending(null); }
+setInterval(renderControls, 1000); renderControls();
 
-    const emailInput = document.getElementById('emailInput');
-    const nameInput = document.getElementById('nameInput');
-    const verifyEmailInput = document.getElementById('verifyEmailInput');
-    const verifyNameInput = document.getElementById('verifyNameInput');
-    const codeInput = document.getElementById('codeInput');
-    const stepEmail = document.getElementById('stepEmail');
-    const stepVerify = document.getElementById('stepVerify');
-    const sendCodeBtn = document.getElementById('sendCodeBtn');
-    const haveCodeBtn = document.getElementById('haveCodeBtn');
-    const verifyBtn = document.getElementById('verifyBtn');
-    const backBtn = document.getElementById('backBtn');
-    const statusBox = document.getElementById('statusBox');
-    const testBadge = document.getElementById('testBadge');
-
-    function setStatus(message, type) {
-      statusBox.textContent = message;
-      statusBox.className = 'status visible ' + type;
-    }
-
-    function clearStatus() {
-      statusBox.textContent = '';
-      statusBox.className = 'status';
-    }
-
-    function setBusy(busy) {
-      sendCodeBtn.disabled = busy;
-      haveCodeBtn.disabled = busy;
-      verifyBtn.disabled = busy;
-      backBtn.disabled = busy;
-    }
-
-    function updateTestMode(isTestMode) {
-      if (isTestMode) {
-        testBadge.classList.add('visible');
-      } else {
-        testBadge.classList.remove('visible');
-      }
-    }
-
-    function callBackend(action, args) {
-      return fetch(WEB_APP_URL, {
-        method: 'POST',
-        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-        body: JSON.stringify({ action: action, args: args })
-      })
-      .then(function(response) {
-        if (!response.ok) {
-          throw new Error('Server error (' + response.status + '). Please try again.');
-        }
-        return response.json();
-      })
-      .then(function(data) {
-        if (!data || !data.ok) {
-          throw new Error((data && data.error) || 'Something went wrong. Try again.');
-        }
-        return data.result;
-      });
-    }
-
-    function getFreshPosition() {
-      return new Promise(function(resolve, reject) {
-        if (!navigator.geolocation) {
-          reject(new Error('Geolocation is not supported by this browser.'));
-          return;
-        }
-        navigator.geolocation.getCurrentPosition(
-          function(pos) {
-            resolve({
-              latitude: pos.coords.latitude,
-              longitude: pos.coords.longitude,
-              accuracy: pos.coords.accuracy,
-              timestamp: pos.timestamp || Date.now()
-            });
-          },
-          function(err) {
-            if (err.code === 1) {
-              reject(new Error('Location permission denied. Enable location access and try again.'));
-            } else if (err.code === 2) {
-              reject(new Error('Unable to determine your location. Move near a window or entrance and try again.'));
-            } else if (err.code === 3) {
-              reject(new Error('Location request timed out. Please try again.'));
-            } else {
-              reject(new Error('Unable to retrieve location.'));
-            }
-          },
-          { enableHighAccuracy: true, timeout: 60000, maximumAge: 0 }
-        );
-      });
-    }
-
-    function showVerifyStep(email, name) {
-      verifyEmailInput.value = email || '';
-      verifyNameInput.value = name || '';
-      stepEmail.classList.add('hidden');
-      stepVerify.classList.remove('hidden');
-    }
-
-    function showEmailStep() {
-      emailInput.value = verifyEmailInput.value || emailInput.value;
-      nameInput.value = verifyNameInput.value || nameInput.value;
-      stepVerify.classList.add('hidden');
-      stepEmail.classList.remove('hidden');
-    }
-
-    sendCodeBtn.addEventListener('click', function() {
-      const email = emailInput.value.trim();
-      const name = nameInput.value.trim();
-      if (!email || !name) {
-        setStatus('Enter your email address and name.', 'error');
-        return;
-      }
-      setBusy(true);
-      setStatus('Checking location and sending code...', 'info');
-      getFreshPosition()
-        .then(function(position) {
-          return callBackend('requestCode', [email, position]);
-        })
-        .then(function(res) {
-          setBusy(false);
-          updateTestMode(res && res.testMode);
-          showVerifyStep(email, name);
-          setStatus((res && res.message) || 'Code sent. Check your inbox.', 'success');
-        })
-        .catch(function(err) {
-          setBusy(false);
-          setStatus((err && err.message) || 'Unable to send code.', 'error');
-        });
-    });
-
-    verifyBtn.addEventListener('click', function() {
-      const email = verifyEmailInput.value.trim();
-      const name = verifyNameInput.value.trim();
-      const code = codeInput.value.trim();
-      if (!email || !name || !code) {
-        setStatus('Enter your email address, name, and verification code.', 'error');
-        return;
-      }
-      setBusy(true);
-      setStatus('Checking location and verifying code...', 'info');
-      getFreshPosition()
-        .then(function(position) {
-          return callBackend('verifyAndCheckIn', [email, code, position, name]);
-        })
-        .then(function(res) {
-          setBusy(false);
-          updateTestMode(res && res.testMode);
-          codeInput.value = '';
-          setStatus((res && res.message) || 'Signed in successfully.', 'success');
-        })
-        .catch(function(err) {
-          setBusy(false);
-          setStatus((err && err.message) || 'Verification failed.', 'error');
-        });
-    });
-
-    haveCodeBtn.addEventListener('click', function() {
-      clearStatus();
-      showVerifyStep(emailInput.value.trim(), nameInput.value.trim());
-    });
-
-    backBtn.addEventListener('click', function() {
-      clearStatus();
-      showEmailStep();
-    });
   </script>
 </body>
 </html>
